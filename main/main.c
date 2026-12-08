@@ -5,6 +5,7 @@ Delete sdkconfig file, full clean and rebuild the project.
 */
 
 #include <stdint.h>
+#include <string.h>
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -35,11 +36,14 @@ static uint8_t uvc_frame_buf[JPEG_BUF_SIZE];
 static int uvc_frame_buf_length = 0;
 static uint8_t uvc_xfer_buf[JPEG_BUF_SIZE];
 static jpeg_enc_handle_t jpeg = NULL;
+static uint8_t enc_buf[JPEG_BUF_SIZE];
 #else
 static uint8_t uvc_frame_buf[SENSOR_PIXEL_COUNT * 2];
-static int uvc_frame_buf_length = SENSOR_PIXEL_COUNT * 2;
+static const int uvc_frame_buf_length = SENSOR_PIXEL_COUNT * 2;
 static uint8_t uvc_xfer_buf[SENSOR_PIXEL_COUNT * 2];
 #endif
+
+static uint8_t uvc_tx_buf[sizeof(uvc_frame_buf)];
 
 static uvc_fb_t uvc_fb;
 static SemaphoreHandle_t frame_buffer_mutex;
@@ -176,13 +180,18 @@ static void cam_stop_cb(void *ctx)
 
 static uvc_fb_t *cam_fb_get_cb(void *ctx)
 {
-    xSemaphoreTake(frame_buffer_mutex, portMAX_DELAY); // hold until driver returns the fb
+
+    if (xSemaphoreTake(frame_buffer_mutex, pdMS_TO_TICKS(50)) == pdTRUE)
+    {
+        memcpy(uvc_tx_buf, uvc_frame_buf, uvc_frame_buf_length);
+        uvc_fb.len = uvc_frame_buf_length;
+        xSemaphoreGive(frame_buffer_mutex);
+    }
 
     struct timeval tv;
     gettimeofday(&tv, NULL);
 
-    uvc_fb.buf = uvc_frame_buf;
-    uvc_fb.len = uvc_frame_buf_length;
+    uvc_fb.buf = uvc_tx_buf;
     uvc_fb.width = SENSOR_WIDTH;
     uvc_fb.height = SENSOR_HEIGHT;
     uvc_fb.format = UVC_FORMAT_JPEG;
@@ -192,7 +201,7 @@ static uvc_fb_t *cam_fb_get_cb(void *ctx)
 
 static void cam_fb_return_cb(uvc_fb_t *fb, void *ctx)
 {
-    xSemaphoreGive(frame_buffer_mutex);
+    // nothing to release: the lock is never held across the transfer
 }
 
 static void thermal_task(void *arg)
@@ -213,12 +222,14 @@ static void thermal_task(void *arg)
             if (MLX90642_GetImage(SA_90642_DEFAULT, (uint16_t *)image_buf) != 0)
             {
                 ESP_LOGW(TAG_MAIN, "Thermal Image Acq Failure");
+                vTaskDelay(pdMS_TO_TICKS(1));
                 continue;
             }
 
             if (MLX90642_DefectCompensate(image_buf) != 0)
             {
                 ESP_LOGW(TAG_MAIN, "Thermal Image Defect Compensation Failure");
+                vTaskDelay(pdMS_TO_TICKS(1));
                 continue;
             }
 
@@ -228,23 +239,31 @@ static void thermal_task(void *arg)
                 continue;
             }
 
-            xSemaphoreTake(frame_buffer_mutex, portMAX_DELAY);
-
 #ifndef CONFIG_FORMAT_UNCOMPR_CAM1
-            jpeg_error_t status = jpeg_enc_process(jpeg, gray_image_buf, SENSOR_PIXEL_COUNT, uvc_frame_buf, sizeof(uvc_frame_buf), &uvc_frame_buf_length);
-            if (status != JPEG_ERR_OK)
+
+            int len = 0;
+            jpeg_error_t st = jpeg_enc_process(jpeg, gray_image_buf, SENSOR_PIXEL_COUNT, enc_buf, sizeof(enc_buf), &len);
+            if (st == JPEG_ERR_OK && len > 0 && len <= (int)sizeof(uvc_frame_buf))
             {
-                ESP_LOGW(TAG_MAIN, "JPEG encoding failed: %d", status);
+                xSemaphoreTake(frame_buffer_mutex, portMAX_DELAY);
+                memcpy(uvc_frame_buf, enc_buf, len);
+                uvc_frame_buf_length = len;
+                xSemaphoreGive(frame_buffer_mutex);
+            }
+            else
+            {
+                ESP_LOGW(TAG_MAIN, "JPEG encoding failed: %d", st);
             }
 #else
+            xSemaphoreTake(frame_buffer_mutex, portMAX_DELAY);
             int status = gray8_to_yuy2(gray_image_buf, uvc_frame_buf, sizeof(gray_image_buf));
+            xSemaphoreGive(frame_buffer_mutex);
+
             if (status != 0)
             {
                 ESP_LOGW(TAG_MAIN, "YUY2 Encoding Failed");
             }
 #endif
-
-            xSemaphoreGive(frame_buffer_mutex);
         }
         else if (ready == MLX90642_NO)
         {
@@ -280,19 +299,20 @@ void app_main(void)
     if (jpeg_enc_open(&enc_cfg, &jpeg) != JPEG_ERR_OK)
     {
         ESP_LOGE(TAG_MAIN, "JPEG encoder open failed");
-        return;
+        esp_restart();
     }
 
     if (jpeg_enc_process(jpeg, gray_image_buf, SENSOR_PIXEL_COUNT, uvc_frame_buf, sizeof(uvc_frame_buf), &uvc_frame_buf_length) != JPEG_ERR_OK)
     {
         ESP_LOGE(TAG_MAIN, "Initial JPEG frame generation failed");
-        return;
+        esp_restart();
     }
 #else
     int status = gray8_to_yuy2(gray_image_buf, uvc_frame_buf, sizeof(gray_image_buf));
     if (status != 0)
     {
         ESP_LOGW(TAG_MAIN, "Initial YUY2 frame generation failed");
+        esp_restart();
     }
 #endif
 
@@ -301,7 +321,7 @@ void app_main(void)
     if (frame_buffer_mutex == NULL)
     {
         ESP_LOGE(TAG_MAIN, "Failed to create frame buffer mutex");
-        return;
+        esp_restart();
     }
 
     uvc_device_config_t uvc_cfg = {
@@ -316,7 +336,7 @@ void app_main(void)
     ESP_ERROR_CHECK(uvc_device_config(0, &uvc_cfg));
     ESP_ERROR_CHECK(uvc_device_init());
 
-    BaseType_t thermal_task_result = xTaskCreate(thermal_task, "thermal_task", 4096, NULL, 5, NULL);
+    BaseType_t thermal_task_result = xTaskCreate(thermal_task, "thermal_task", 8192, NULL, 5, NULL);
 
     if (thermal_task_result != pdPASS)
     {
