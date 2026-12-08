@@ -15,8 +15,8 @@ Delete sdkconfig file, full clean and rebuild the project.
 #include <MLX90642_depends.h>
 #include <MLX90642.h>
 
-#define SDA 5
-#define SCL 6
+#define I2C_SDA_GPIO 5
+#define I2C_SCL_GPIO 6
 #define USE_I2C_FM_PLUS
 // #define USE_I2C_FM
 
@@ -24,29 +24,29 @@ Delete sdkconfig file, full clean and rebuild the project.
 #define SENSOR_HEIGHT 24
 #define SENSOR_PIXEL_COUNT (SENSOR_WIDTH * SENSOR_HEIGHT)
 
-static volatile uint8_t camera_enabled = 0;
+static volatile uint8_t streaming = 0;
 
-static int16_t image_buf[SENSOR_PIXEL_COUNT] = {0};
-static uint8_t gray_image_buf[SENSOR_PIXEL_COUNT] = {0};
+static int16_t thermal_raw[SENSOR_PIXEL_COUNT] = {0};
+static uint8_t gray8_frame[SENSOR_PIXEL_COUNT] = {0};
 
 #ifndef CONFIG_FORMAT_UNCOMPR_CAM1
 #include "esp_jpeg_enc.h"
-#define JPEG_BUF_SIZE (8 * 1024) // 8 KiB to be safe
-static uint8_t uvc_frame_buf[JPEG_BUF_SIZE];
-static int uvc_frame_buf_length = 0;
-static uint8_t uvc_xfer_buf[JPEG_BUF_SIZE];
-static jpeg_enc_handle_t jpeg = NULL;
-static uint8_t enc_buf[JPEG_BUF_SIZE];
+#define MAX_FRAME_BYTES (8 * 1024) // 8 KiB to be safe
+static uint8_t latest_frame[MAX_FRAME_BYTES];
+static int latest_frame_len = 0;
+static uint8_t uvc_driver_buf[MAX_FRAME_BYTES];
+static jpeg_enc_handle_t jpeg_encoder = NULL;
+static uint8_t encode_buf[MAX_FRAME_BYTES];
 #else
-static uint8_t uvc_frame_buf[SENSOR_PIXEL_COUNT * 2];
-static const int uvc_frame_buf_length = SENSOR_PIXEL_COUNT * 2;
-static uint8_t uvc_xfer_buf[SENSOR_PIXEL_COUNT * 2];
+static uint8_t latest_frame[SENSOR_PIXEL_COUNT * 2];
+static const int latest_frame_len = SENSOR_PIXEL_COUNT * 2;
+static uint8_t uvc_driver_buf[SENSOR_PIXEL_COUNT * 2];
 #endif
 
-static uint8_t uvc_tx_buf[sizeof(uvc_frame_buf)];
+static uint8_t tx_frame[sizeof(latest_frame)];
 
-static uvc_fb_t uvc_fb;
-static SemaphoreHandle_t frame_buffer_mutex;
+static uvc_fb_t tx_fb;
+static SemaphoreHandle_t latest_frame_mutex;
 
 static const char *TAG_MAIN = "main.c";
 
@@ -57,22 +57,22 @@ static int gray16_to_gray8(int16_t *data_in, uint8_t *data_out, int32_t data_in_
         return -1;
     }
 
-    int32_t max = INT16_MIN;
-    int32_t min = INT16_MAX;
+    int32_t pix_max = INT16_MIN;
+    int32_t pix_min = INT16_MAX;
 
     for (int32_t i = 0; i < data_in_len; i++)
     {
-        if (data_in[i] > max)
+        if (data_in[i] > pix_max)
         {
-            max = data_in[i];
+            pix_max = data_in[i];
         }
-        if (data_in[i] < min)
+        if (data_in[i] < pix_min)
         {
-            min = data_in[i];
+            pix_min = data_in[i];
         }
     }
 
-    int32_t range = max - min;
+    int32_t range = pix_max - pix_min;
     if (range == 0)
     {
         range = 1;
@@ -80,7 +80,7 @@ static int gray16_to_gray8(int16_t *data_in, uint8_t *data_out, int32_t data_in_
 
     for (uint32_t i = 0; i < data_in_len; i++)
     {
-        data_out[i] = (uint8_t)((uint32_t)((data_in[i] - min) * 0xFF) / range);
+        data_out[i] = (uint8_t)((uint32_t)((data_in[i] - pix_min) * 0xFF) / range);
     }
 
     return 0;
@@ -120,7 +120,7 @@ static int thermal_init()
     uint8_t mlx90642_i2c_mode = MLX90642_I2C_MODE_FM;
 #endif
 
-    status = MLX90642_I2Cinit(0, SA_90642_DEFAULT, SDA, SCL, i2c_speed, 0);
+    status = MLX90642_I2Cinit(0, SA_90642_DEFAULT, I2C_SDA_GPIO, I2C_SCL_GPIO, i2c_speed, 0);
     if (status != 0)
     {
         ESP_LOGE(TAG_MAIN, "I2C Init Failure");
@@ -165,41 +165,41 @@ static int thermal_init()
     return status;
 }
 
-static esp_err_t cam_start_cb(uvc_format_t format, int width, int height, int rate, void *ctx)
+static esp_err_t uvc_on_start(uvc_format_t format, int width, int height, int rate, void *ctx)
 {
-    camera_enabled = 1;
+    streaming = 1;
     ESP_LOGI(TAG_MAIN, "UVC start: %dx%d @ %d fps", width, height, rate);
     return ESP_OK;
 }
 
-static void cam_stop_cb(void *ctx)
+static void uvc_on_stop(void *ctx)
 {
-    camera_enabled = 0;
+    streaming = 0;
     ESP_LOGI(TAG_MAIN, "UVC stop");
 }
 
-static uvc_fb_t *cam_fb_get_cb(void *ctx)
+static uvc_fb_t *uvc_get_frame(void *ctx)
 {
 
-    if (xSemaphoreTake(frame_buffer_mutex, pdMS_TO_TICKS(50)) == pdTRUE)
+    if (xSemaphoreTake(latest_frame_mutex, pdMS_TO_TICKS(50)) == pdTRUE)
     {
-        memcpy(uvc_tx_buf, uvc_frame_buf, uvc_frame_buf_length);
-        uvc_fb.len = uvc_frame_buf_length;
-        xSemaphoreGive(frame_buffer_mutex);
+        memcpy(tx_frame, latest_frame, latest_frame_len);
+        tx_fb.len = latest_frame_len;
+        xSemaphoreGive(latest_frame_mutex);
     }
 
     struct timeval tv;
     gettimeofday(&tv, NULL);
 
-    uvc_fb.buf = uvc_tx_buf;
-    uvc_fb.width = SENSOR_WIDTH;
-    uvc_fb.height = SENSOR_HEIGHT;
-    uvc_fb.format = UVC_FORMAT_JPEG;
-    uvc_fb.timestamp = tv;
-    return &uvc_fb;
+    tx_fb.buf = tx_frame;
+    tx_fb.width = SENSOR_WIDTH;
+    tx_fb.height = SENSOR_HEIGHT;
+    tx_fb.format = UVC_FORMAT_JPEG;
+    tx_fb.timestamp = tv;
+    return &tx_fb;
 }
 
-static void cam_fb_return_cb(uvc_fb_t *fb, void *ctx)
+static void uvc_return_frame(uvc_fb_t *fb, void *ctx)
 {
     // nothing to release: the lock is never held across the transfer
 }
@@ -208,7 +208,7 @@ static void thermal_task(void *arg)
 {
     while (true)
     {
-        if (!camera_enabled)
+        if (!streaming)
         {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
@@ -219,21 +219,21 @@ static void thermal_task(void *arg)
         if (ready == MLX90642_YES)
         {
 
-            if (MLX90642_GetImage(SA_90642_DEFAULT, (uint16_t *)image_buf) != 0)
+            if (MLX90642_GetImage(SA_90642_DEFAULT, (uint16_t *)thermal_raw) != 0)
             {
                 ESP_LOGW(TAG_MAIN, "Thermal Image Acq Failure");
                 vTaskDelay(pdMS_TO_TICKS(1));
                 continue;
             }
 
-            if (MLX90642_DefectCompensate(image_buf) != 0)
+            if (MLX90642_DefectCompensate(thermal_raw) != 0)
             {
                 ESP_LOGW(TAG_MAIN, "Thermal Image Defect Compensation Failure");
                 vTaskDelay(pdMS_TO_TICKS(1));
                 continue;
             }
 
-            if (gray16_to_gray8(image_buf, gray_image_buf, SENSOR_PIXEL_COUNT) != 0)
+            if (gray16_to_gray8(thermal_raw, gray8_frame, SENSOR_PIXEL_COUNT) != 0)
             {
                 ESP_LOGW(TAG_MAIN, "Grayscale conversion failed");
                 continue;
@@ -241,25 +241,25 @@ static void thermal_task(void *arg)
 
 #ifndef CONFIG_FORMAT_UNCOMPR_CAM1
 
-            int len = 0;
-            jpeg_error_t st = jpeg_enc_process(jpeg, gray_image_buf, SENSOR_PIXEL_COUNT, enc_buf, sizeof(enc_buf), &len);
-            if (st == JPEG_ERR_OK && len > 0 && len <= (int)sizeof(uvc_frame_buf))
+            int enc_len = 0;
+            jpeg_error_t enc_status = jpeg_enc_process(jpeg_encoder, gray8_frame, SENSOR_PIXEL_COUNT, encode_buf, sizeof(encode_buf), &enc_len);
+            if (enc_status == JPEG_ERR_OK && enc_len > 0 && enc_len <= (int)sizeof(latest_frame))
             {
-                xSemaphoreTake(frame_buffer_mutex, portMAX_DELAY);
-                memcpy(uvc_frame_buf, enc_buf, len);
-                uvc_frame_buf_length = len;
-                xSemaphoreGive(frame_buffer_mutex);
+                xSemaphoreTake(latest_frame_mutex, portMAX_DELAY);
+                memcpy(latest_frame, encode_buf, enc_len);
+                latest_frame_len = enc_len;
+                xSemaphoreGive(latest_frame_mutex);
             }
             else
             {
-                ESP_LOGW(TAG_MAIN, "JPEG encoding failed: %d", st);
+                ESP_LOGW(TAG_MAIN, "JPEG encoding failed: %d", enc_status);
             }
 #else
-            xSemaphoreTake(frame_buffer_mutex, portMAX_DELAY);
-            int status = gray8_to_yuy2(gray_image_buf, uvc_frame_buf, sizeof(gray_image_buf));
-            xSemaphoreGive(frame_buffer_mutex);
+            xSemaphoreTake(latest_frame_mutex, portMAX_DELAY);
+            int enc_status = gray8_to_yuy2(gray8_frame, latest_frame, sizeof(gray8_frame));
+            xSemaphoreGive(latest_frame_mutex);
 
-            if (status != 0)
+            if (enc_status != 0)
             {
                 ESP_LOGW(TAG_MAIN, "YUY2 Encoding Failed");
             }
@@ -296,41 +296,41 @@ void app_main(void)
     enc_cfg.src_type = JPEG_PIXEL_FORMAT_GRAY;
     enc_cfg.subsampling = JPEG_SUBSAMPLE_GRAY;
     enc_cfg.quality = 100;
-    if (jpeg_enc_open(&enc_cfg, &jpeg) != JPEG_ERR_OK)
+    if (jpeg_enc_open(&enc_cfg, &jpeg_encoder) != JPEG_ERR_OK)
     {
         ESP_LOGE(TAG_MAIN, "JPEG encoder open failed");
         esp_restart();
     }
 
-    if (jpeg_enc_process(jpeg, gray_image_buf, SENSOR_PIXEL_COUNT, uvc_frame_buf, sizeof(uvc_frame_buf), &uvc_frame_buf_length) != JPEG_ERR_OK)
+    if (jpeg_enc_process(jpeg_encoder, gray8_frame, SENSOR_PIXEL_COUNT, latest_frame, sizeof(latest_frame), &latest_frame_len) != JPEG_ERR_OK)
     {
         ESP_LOGE(TAG_MAIN, "Initial JPEG frame generation failed");
         esp_restart();
     }
 #else
-    int status = gray8_to_yuy2(gray_image_buf, uvc_frame_buf, sizeof(gray_image_buf));
-    if (status != 0)
+    int enc_status = gray8_to_yuy2(gray8_frame, latest_frame, sizeof(gray8_frame));
+    if (enc_status != 0)
     {
         ESP_LOGW(TAG_MAIN, "Initial YUY2 frame generation failed");
         esp_restart();
     }
 #endif
 
-    frame_buffer_mutex = xSemaphoreCreateMutex();
+    latest_frame_mutex = xSemaphoreCreateMutex();
 
-    if (frame_buffer_mutex == NULL)
+    if (latest_frame_mutex == NULL)
     {
         ESP_LOGE(TAG_MAIN, "Failed to create frame buffer mutex");
         esp_restart();
     }
 
     uvc_device_config_t uvc_cfg = {
-        .uvc_buffer = uvc_xfer_buf,
-        .uvc_buffer_size = sizeof(uvc_xfer_buf),
-        .start_cb = cam_start_cb,
-        .fb_get_cb = cam_fb_get_cb,
-        .fb_return_cb = cam_fb_return_cb,
-        .stop_cb = cam_stop_cb,
+        .uvc_buffer = uvc_driver_buf,
+        .uvc_buffer_size = sizeof(uvc_driver_buf),
+        .start_cb = uvc_on_start,
+        .fb_get_cb = uvc_get_frame,
+        .fb_return_cb = uvc_return_frame,
+        .stop_cb = uvc_on_stop,
         .cb_ctx = NULL,
     };
     ESP_ERROR_CHECK(uvc_device_config(0, &uvc_cfg));
