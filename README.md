@@ -2,9 +2,9 @@
 
 My first project in ESP-IDF. An ESP32-S3 thermal UVC camera using the MLX90642 infrared sensor. Captures 32×24 thermal images, processes and converts them to grayscale, encodes them as JPEG, and streams the frames to a host computer over USB.
 
-| 8-bit Grayscale Image | False-Color Image |
-| :---: | :---: |
-| ![cold blue](pics/readme_bw.jpg) | ![cold blue](pics/readme_coldblue.jpg) |
+| 8-bit Grayscale (White-Hot) | 8-bit Grayscale (Black-Hot) | Ironbow | Rainbow |
+| :---: | :---: | :---: | :---: |
+| ![whitehot](pics/whitehot_10x.gif) | ![blackhot](pics/blackhot_10x.gif) | ![ironbow](pics/ironbow_10x.gif) | ![rainbow](pics/rainbow_10x.gif) |
 
 ## Credits
 
